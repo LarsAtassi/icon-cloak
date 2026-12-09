@@ -73,7 +73,8 @@ After launch you'll see two new items in the menu bar: `»` and a thin `|`.
     your pointer is on the menu bar or a menu is open, so it never hides an icon you're using.
   - **The keyboard shortcut**, which you can change: click it and press the new combination
     (Esc cancels, **Reset** restores ⌃⌥⌘H).
-  - **Launch at login.**
+  - **Launch at login.** IconCloak remembers this and switches it back on after an update
+    (macOS forgets it when the app is replaced).
   - **Only hide icons on the main display.** With several displays, hiding normally follows
     the display your pointer is on. With this on, it's always set up for the main display.
     Displays of the same size as the main one hide the icons too, since menu bar items have

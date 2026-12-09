@@ -118,15 +118,19 @@ Collapsed:  [app menus][filler] (notch) [| as filler] [«] [visible icons]
   has seen (by bundle ID). When an unknown app's icon shows up left of `|`, it ⌘-drags it right
   of `|` (with the filler visible, see below), then checks the arrangement of its own items. Hidden icons can't be
   seen through accessibility at all, so when an unknown app launches while collapsed,
-  IconCloak briefly expands to check. Background-only apps are skipped, and apps without an
-  icon are remembered too. On the first run, everything already in the menu bar counts as
+  IconCloak briefly expands to check. Background-only apps and Apple's own apps and agents
+  (`com.apple.*`, dozens of which launch over time) are skipped, and apps without an icon are
+  remembered too. On the first run, everything already in the menu bar counts as
   known, and more than three unknown icons at once are taken as an existing arrangement, not
   new apps. `NSWorkspace.didLaunchApplicationNotification` isn't posted for apps without a
   Dock icon (most menu bar apps), so IconCloak observes `runningApplications` instead.
 - **A filler on the wrong side.** If the filler ends up right of `|` (an icon dropped between
-  them, for example), no width makes the icons hide. While hidden, IconCloak checks for that
-  (the filler is then the rightmost of its items), shows the icons, re-arranges and hides
-  again, once. And if shrinking and growing the right filler keeps repeating, it stops after
+  them, for example), it takes `|`'s place and no width makes the icons hide. So when `|` is
+  pushed aside while the filler is reported on the right side, IconCloak shows the icons,
+  re-arranges and hides again, once. The filler's position alone says nothing: with `|` in
+  place, a filler in the overflow (short room left of the notch, e.g. an app with many menus)
+  is reported at `«` as well, and that state is fine. (0.1.7 took it for a misplaced filler
+  and re-hid the icons on every switch to such an app.) And if shrinking and growing the right filler keeps repeating, it stops after
   three rounds, shows the icons and pauses auto-hide.
 - **Its own drags.** A simulated drag takes the real pointer for about a second, and checking
   the arrangement shifts the icons for a moment (the filler has to be shown to be found). So
@@ -163,7 +167,17 @@ Collapsed:  [app menus][filler] (notch) [| as filler] [«] [visible icons]
   one (`CGDisplayIsBuiltin`); otherwise it shows the icons, refuses to hide and sets its three
   items to `isVisible = false`, which macOS restores in place later. Since `»` and its menu
   are gone then, launching the app a second time (which quits again right away) sends the
-  running one a distributed notification to open its settings.
+  running one a distributed notification to open its settings. Display changes are acted on
+  1.5 s after the last one: while docking, displays appear one at a time and the main display
+  changes in between.
+- **Reading other apps.** The app menus' width comes from the frontmost app's accessibility
+  menu bar. Only the contiguous row counts (Teams reports a stray element far to the right),
+  and a failed read is retried a few times, since apps don't answer while launching.
+  Accessibility calls block until the other app answers, 6 s by default; IconCloak makes them
+  on its main thread, which also serves its click tap, so the timeout is set to 1.5 s.
+- **Launch at login** is an `SMAppService.mainApp` registration, which macOS drops when the
+  app bundle is replaced (every update). IconCloak remembers the choice in its defaults and
+  registers again at launch if needed.
 - **Expanding** animates the items shrinking back from filler width (~300 ms, drawn by
   `MenuBarAgent`, so `NSAnimationContext` can't turn it off). During that time `»` and `|`
   are drawn transparent: they take their final width, so nothing shifts when they appear,

@@ -55,7 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var expandedInset: CGFloat?
     private var shrinkSteps = 0
     private var lastMeasuredInset: CGFloat?
-    private var misplacedFillerChecks = 0
+    private var menuReadFailures = 0
     private var ownDragUntil = Date.distantPast // IconCloak's own simulated drag is in progress
     private var needsArrange = false            // the user ⌘-dragged; arrangement not checked yet
     private var lastOwnDragEnd = Date.distantPast
@@ -123,6 +123,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         divider.autosaveName = "IconCloak.divider"
         filler = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         filler.autosaveName = "IconCloak.filler"
+        // Accessibility calls block until the other app answers (6 s by default). IconCloak asks
+        // from its main thread, which also serves its click tap, so a hung app must not hold
+        // it up for long.
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1.5)
         configureButtons()
         registerHotKey()
         let settings = SettingsModel.shared
@@ -144,6 +148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.updateFillers()
         }
         settings.logMessage = { [weak self] in self?.log($0) }
+        settings.restoreLaunchAtLogin()
         // Frames are only valid once macOS has laid the items out.
         toggle.isVisible = true
         divider.isVisible = true
@@ -182,7 +187,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.log("screen parameters changed: \(NSScreen.screens.map { "\($0.localizedName) \($0.frame)" })")
             self.fillerScreen = nil
             self.autoHideSuspended = false
-            self.updateStandby()
+            // Displays come and go one at a time while docking, and the main display changes
+            // in between: decide once things have settled.
+            self.standbySettle?.cancel()
+            let settle = DispatchWorkItem { [weak self] in self?.updateStandby() }
+            self.standbySettle = settle
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: settle)
             self.updateFillers()
         }
 
@@ -190,7 +200,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? FileManager.default.removeItem(at: logURL)
         }
         let trusted = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-        log("Launched on macOS \(ProcessInfo.processInfo.operatingSystemVersionString), accessibility=\(trusted)")
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let loginItem = ["not registered", "enabled", "requires approval", "not found"]
+        let loginStatus = SMAppService.mainApp.status.rawValue
+        log("Launched \(version) on macOS \(ProcessInfo.processInfo.operatingSystemVersionString), accessibility=\(trusted), "
+            + "launch at login: \(loginItem.indices.contains(loginStatus) ? loginItem[loginStatus] : "\(loginStatus)")")
         if trusted {
             installClickTap()
         } else {
@@ -384,9 +398,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         guard let menusWidth = appMenusWidth() else {
-            log("fillers: can't read app menus (accessibility not granted?)")
+            // Common for a moment while an app launches or comes to the front: try again.
+            menuReadFailures += 1
+            if menuReadFailures <= 6 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.updateFillers() }
+            } else if menuReadFailures == 7 {
+                log("fillers: can't read app menus (accessibility not granted?)")
+            }
             return
         }
+        menuReadFailures = 0
         let toggleRight = screen.frame.maxX - inset
         let menusEnd = screen.frame.minX + menusWidth
         let notchLeft = screen.auxiliaryTopLeftArea?.maxX ?? screen.frame.midX
@@ -413,7 +434,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startScreenWatch() {
         screenWatch?.invalidate()
         missingToggleChecks = 0
-        misplacedFillerChecks = 0
         lastMeasuredInset = nil
         screenWatch = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
             guard let self, self.collapsed, let screen = self.targetScreen() else { return }
@@ -423,21 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let notchRight = screen.auxiliaryTopRightArea?.minX ?? screen.frame.midX
             // In place = still on the right side of the notch. Its left end may reach under the
             // notch (macOS 27.2 allows that); pushed aside, it ends up left of the notch.
-            let toggleFrame = self.itemFrame(Label.toggle, on: screen)
-            // The filler must be left of "|". If it ended up right of it (e.g. after an icon was
-            // dropped between them), no filler width works: re-arrange once, then hide again.
-            if let fillerFrame = self.itemFrame(Label.filler, on: screen), fillerFrame.maxX > notchRight + 4,
-               fillerFrame.maxX >= (toggleFrame?.maxX ?? 0) - 2 {
-                self.misplacedFillerChecks += 1
-                guard self.misplacedFillerChecks >= 2, !self.repairedFiller else { return }
-                self.repairedFiller = true
-                self.log("filler is right of |: re-arranging")
-                self.setCollapsed(false)
-                self.arrangeItems { self.setCollapsed(true) }
-                return
-            }
-            self.misplacedFillerChecks = 0
-            if let frame = toggleFrame, frame.maxX > notchRight + 4 {
+            if let frame = self.itemFrame(Label.toggle, on: screen), frame.maxX > notchRight + 4 {
                 // Its right edge shows exactly how much sits right of it.
                 self.missingToggleChecks = 0
                 self.shrinkSteps = 0
@@ -473,8 +479,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.missingToggleChecks += 1
                 guard self.missingToggleChecks >= 2 else { return }
                 self.missingToggleChecks = 0
+                // The filler must be left of "|". If it ended up right of it (an icon dropped
+                // between them), it takes "|"'s place and no width helps: check the arrangement
+                // once, then hide again. Only with "|" pushed aside: while "|" is in place, a
+                // filler in the overflow is reported at "«" too, and that's fine.
+                if !self.repairedFiller, let fillerFrame = self.itemFrame(Label.filler, on: screen),
+                   fillerFrame.maxX > notchRight + 4 {
+                    self.repairedFiller = true
+                    self.log("| is pushed aside and the filler sits on its side: checking the arrangement")
+                    self.setCollapsed(false)
+                    self.arrangeItems { self.setCollapsed(true) }
+                    return
+                }
                 self.shrinkSteps += 1
-                guard self.shrinkSteps <= 6, let inset = self.toggleRightInset else {
+                // (A filler that's already tiny can't be the problem either.)
+                guard self.shrinkSteps <= 6, self.toggle.length > 40, let inset = self.toggleRightInset else {
                     self.log("right filler doesn't fit even after shrinking: showing the icons, auto-hide paused")
                     self.autoHideSuspended = true
                     self.setCollapsed(false)
@@ -639,11 +658,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         var menuBar: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBar) == .success else { return nil }
-        let frames = axChildren(menuBar as! AXUIElement).map { axFrame($0) }.filter { $0.width > 0 }
-        guard let first = frames.min(by: { $0.minX < $1.minX }), let last = frames.max(by: { $0.maxX < $1.maxX }) else { return nil }
+        let frames = axChildren(menuBar as! AXUIElement).map { axFrame($0) }.filter { $0.width > 0 }.sorted { $0.minX < $1.minX }
+        guard let first = frames.first else { return nil }
+        // Menus sit side by side. Some apps (Teams) also report a stray element far to the
+        // right, which isn't part of the row: stop at the first gap.
+        var end = first.maxX
+        for frame in frames.dropFirst() {
+            if frame.minX - end > 40 { break }
+            end = max(end, frame.maxX)
+        }
         // The Apple menu starts at its display's left edge.
         let displayLeft = NSScreen.screens.first { $0.frame.minX <= first.midX && first.midX < $0.frame.maxX }?.frame.minX ?? first.minX
-        return last.maxX - displayLeft
+        return end - displayLeft
     }
 
     // MARK: - Overflow button
@@ -763,6 +789,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private static let showSettingsNotification = Notification.Name("io.github.larsatassi.IconCloak.showSettings")
     private var standingBy = false
+    private var standbySettle: DispatchWorkItem?
 
     /// With "Turn off when the main display is an external one": whether the main display
     /// (the one with the primary menu bar) is the built-in one. A closed lid counts as external.
@@ -830,7 +857,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func statusItemsByApp() -> [(app: String, frame: CGRect)] {
         var result: [(app: String, frame: CGRect)] = []
         for app in NSWorkspace.shared.runningApplications {
-            guard app.processIdentifier != getpid(), let id = app.bundleIdentifier else { continue }
+            // Background-only apps (about half of all processes) can't have menu bar icons.
+            guard app.processIdentifier != getpid(), app.activationPolicy != .prohibited, let id = app.bundleIdentifier else { continue }
             let ax = AXUIElementCreateApplication(app.processIdentifier)
             var bar: CFTypeRef?
             guard AXUIElementCopyAttributeValue(ax, kAXExtrasMenuBarAttribute as CFString, &bar) == .success, let bar else { continue }
@@ -847,6 +875,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Background-only apps (most launches) can't have menu bar icons.
             guard let self, !app.isTerminated, app.activationPolicy != .prohibited, AXIsProcessTrusted() else { return }
             if !self.collapsed { return self.adoptNewStatusItems(checking: id) }
+            // Not for Apple's own apps and agents: dozens of them launch over time, and their
+            // menu bar icons belong to Control Centre anyway. (An icon one of them does add is
+            // still found the next time the icons are shown.)
+            if id.hasPrefix("com.apple.") { return }
             // Hidden icons can't be seen, so show them for a moment, when the user isn't busy.
             self.whenQuiet {
                 guard self.collapsed, !self.arranging, !self.peeking, !app.isTerminated else { return }
@@ -1210,6 +1242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                          EventHotKeyID(signature: OSType(0x49434C4B), id: 1),
                                          GetApplicationEventTarget(), 0, &hotKeyRef)
         log("shortcut \(shortcut.description)\(status == noErr ? "" : " could not be registered (already in use?)")")
+        SettingsModel.shared.shortcutError = status == noErr ? nil : "\(shortcut.description) is already used by another app or by macOS."
     }
 
     // MARK: - Development controls
@@ -1219,7 +1252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Remote control for automated testing, compiled only into dev builds
     /// (`scripts/build-app.sh --dev`). Any local process can post these notifications, and
     /// IconCloak holds the Accessibility permission, so this must never ship in a release.
-    /// Usage: `build/ctl collapse|expand|log|axdump|extras|trace|evlog:<s>|nowatch|misplace|fillervis:0/1|pressoverflow|click:x,y|cmddrag:x1,x2|autohide:<s>|len:<item>,<n>|front|arrange`.
+    /// Usage: `build/ctl collapse|expand|log|axdump|extras|trace|evlog:<s>|nowatch|misplace|fillervis:0/1|keyname:<code>|settingserr:0/1|loginitem:0/1|builtinonly:0/1|userdrag:x1,x2|pressoverflow|click:x,y|cmddrag:x1,x2|autohide:<s>|len:<item>,<n>|front|arrange`.
     private func installDevControls() {
         DistributedNotificationCenter.default().addObserver(forName: .init("dev.iconcloak.cmd"), object: nil, queue: .main) { [weak self] note in
             guard let self, let cmd = note.object as? String else { return }
@@ -1284,6 +1317,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.drag(from: p[0], to: p[1], on: NSScreen.screens.first) { self.userDraggedInMenuBar() }
             case let c where c.hasPrefix("builtinonly:"):
                 SettingsModel.shared.builtInDisplayOnly = c.hasSuffix("1")
+            case let c where c.hasPrefix("keyname:"):
+                // "keyname:16" — how a key code is shown in the settings (depends on the keyboard layout).
+                let code = UInt32(c.dropFirst(8)) ?? 0
+                self.log("keyname \(code) = \(Shortcut(keyCode: code, modifiers: UInt32(cmdKey)).description)")
+            case let c where c.hasPrefix("settingserr:"):
+                SettingsModel.shared.shortcutError = c.hasSuffix("1") ? "⌃⌥⌘H is already used by another app or by macOS." : nil
+            case let c where c.hasPrefix("loginitem:"):
+                SettingsModel.shared.launchAtLogin = c.hasSuffix("1")
+                self.log("login item: status \(SMAppService.mainApp.status.rawValue), error \(SettingsModel.shared.launchAtLoginError ?? "none")")
             case "nowatch": self.screenWatch?.invalidate(); self.log("screen watch stopped")
             case "trace":
                 // Logs where "|" and the filler are, every 0.15 s for 4 s.

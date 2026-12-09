@@ -30,20 +30,51 @@ struct Shortcut: Equatable {
         if modifiers & UInt32(optionKey) != 0 { text += "⌥" }
         if modifiers & UInt32(shiftKey) != 0 { text += "⇧" }
         if modifiers & UInt32(cmdKey) != 0 { text += "⌘" }
-        return text + (Self.keyNames[keyCode] ?? "Key \(keyCode)")
+        return text + (Self.specialKeyNames[keyCode] ?? Self.layoutKeyName(keyCode) ?? Self.ansiKeyNames[keyCode] ?? "Key \(keyCode)")
     }
 
-    private static let keyNames: [UInt32: String] = {
+    /// Keys that have a symbol or a name instead of a character.
+    private static let specialKeyNames: [UInt32: String] = {
         var names: [UInt32: String] = [
-            UInt32(kVK_Space): "Space", UInt32(kVK_Return): "↩", UInt32(kVK_Escape): "⎋",
-            UInt32(kVK_Tab): "⇥", UInt32(kVK_Delete): "⌫",
+            UInt32(kVK_Space): "Space", UInt32(kVK_Return): "↩", UInt32(kVK_ANSI_KeypadEnter): "⌤", UInt32(kVK_Escape): "⎋",
+            UInt32(kVK_Tab): "⇥", UInt32(kVK_Delete): "⌫", UInt32(kVK_ForwardDelete): "⌦",
             UInt32(kVK_LeftArrow): "←", UInt32(kVK_RightArrow): "→",
             UInt32(kVK_UpArrow): "↑", UInt32(kVK_DownArrow): "↓",
+            UInt32(kVK_Home): "↖", UInt32(kVK_End): "↘", UInt32(kVK_PageUp): "⇞", UInt32(kVK_PageDown): "⇟",
         ]
-        let letters = "ANSBCDEFGHIJKLMNOPQRSTUVWXYZ"
+        let functionKeys = [kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+                            kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20]
+        for (index, code) in functionKeys.enumerated() { names[UInt32(code)] = "F\(index + 1)" }
+        return names
+    }()
+
+    /// What the key types on the current keyboard layout (key codes are positions: the key
+    /// right of T is "Y" on a US keyboard and "Z" on a German or Swiss one).
+    private static func layoutKeyName(_ keyCode: UInt32) -> String? {
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let property = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let layoutData = Unmanaged<CFData>.fromOpaque(property).takeUnretainedValue() as Data
+        var deadKeyState: UInt32 = 0
+        var length = 0
+        var characters = [UniChar](repeating: 0, count: 4)
+        let status = layoutData.withUnsafeBytes { bytes -> OSStatus in
+            guard let layout = bytes.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return OSStatus(paramErr) }
+            return UCKeyTranslate(layout, UInt16(keyCode), UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()),
+                                  OptionBits(kUCKeyTranslateNoDeadKeysBit), &deadKeyState, characters.count, &length, &characters)
+        }
+        guard status == noErr, length > 0 else { return nil }
+        let name = String(utf16CodeUnits: characters, count: length)
+        guard let first = name.unicodeScalars.first,
+              !CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains(first) else { return nil }
+        let upper = name.uppercased()
+        return upper.count == name.count ? upper : name
+    }
+
+    /// Fallback when the layout can't be read: the US layout.
+    private static let ansiKeyNames: [UInt32: String] = {
+        var names: [UInt32: String] = [:]
         let letterCodes: [UInt32] = [0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6]
         for (code, letter) in zip(letterCodes, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") { names[code] = String(letter) }
-        _ = letters
         for (digit, code) in zip("1234567890", [18, 19, 20, 21, 23, 22, 26, 28, 25, 29] as [UInt32]) { names[code] = String(digit) }
         return names
     }()
@@ -70,23 +101,40 @@ final class SettingsModel: ObservableObject {
     var onDisplayModeChanged: (() -> Void)?
     var logMessage: ((String) -> Void)?
 
-    @Published var autoHideEnabled: Bool = UserDefaults.standard.integer(forKey: "autoHideDelay") > 0 {
-        didSet { saveAutoHide() }
+    /// Set while `reload` copies stored values into the model: nothing is saved or applied then.
+    private var loading = false
+
+    @Published var autoHideEnabled: Bool = SettingsModel.storedAutoHide.enabled {
+        didSet { if autoHideEnabled != oldValue { saveAutoHide() } }
     }
-    @Published var autoHideSeconds: Int = max(UserDefaults.standard.integer(forKey: "autoHideDelay"), 5) {
-        didSet { saveAutoHide() }
+    @Published var autoHideSeconds: Int = SettingsModel.storedAutoHide.seconds {
+        didSet {
+            // The text field accepts anything; keep what's shown and what's stored the same.
+            let clamped = min(max(autoHideSeconds, 1), 3600)
+            if autoHideSeconds != clamped { autoHideSeconds = clamped }
+            if clamped != oldValue { saveAutoHide() }
+        }
     }
     @Published var shortcut: Shortcut = .current {
         didSet {
+            guard shortcut != oldValue, !loading else { return }
             Shortcut.current = shortcut
             onShortcutChanged?()
         }
     }
+    /// Set by the app when the shortcut couldn't be registered.
+    @Published var shortcutError: String?
     @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled {
         didSet {
-            guard launchAtLogin != (SMAppService.mainApp.status == .enabled) else { return }
+            guard !loading, launchAtLogin != (SMAppService.mainApp.status == .enabled) else { return }
+            launchAtLoginError = nil
             do {
                 try launchAtLogin ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
+                // Remembered, so it can be restored when macOS drops it (see restoreLaunchAtLogin).
+                UserDefaults.standard.set(launchAtLogin, forKey: "launchAtLogin")
+                if launchAtLogin, SMAppService.mainApp.status == .requiresApproval {
+                    launchAtLoginError = "Allow IconCloak in System Settings → General → Login Items."
+                }
             } catch {
                 logMessage?("launch at login failed: \(error)")
                 launchAtLoginError = error.localizedDescription
@@ -97,20 +145,66 @@ final class SettingsModel: ObservableObject {
     @Published var launchAtLoginError: String?
     @Published var mainDisplayOnly: Bool = UserDefaults.standard.bool(forKey: "hideOnMainDisplayOnly") {
         didSet {
+            guard mainDisplayOnly != oldValue, !loading else { return }
             UserDefaults.standard.set(mainDisplayOnly, forKey: "hideOnMainDisplayOnly")
             onDisplayModeChanged?()
         }
     }
     @Published var builtInDisplayOnly: Bool = UserDefaults.standard.bool(forKey: "builtInDisplayOnly") {
         didSet {
+            guard builtInDisplayOnly != oldValue, !loading else { return }
             UserDefaults.standard.set(builtInDisplayOnly, forKey: "builtInDisplayOnly")
             onDisplayModeChanged?()
         }
     }
 
+    /// "autoHideDelay" is what the app uses (0 = off). The seconds are kept separately too, so
+    /// they survive switching auto-hide off.
+    private static var storedAutoHide: (enabled: Bool, seconds: Int) {
+        let delay = UserDefaults.standard.integer(forKey: "autoHideDelay")
+        let remembered = UserDefaults.standard.integer(forKey: "autoHideSeconds")
+        return (delay > 0, delay > 0 ? delay : (remembered > 0 ? remembered : 5))
+    }
+
     private func saveAutoHide() {
-        UserDefaults.standard.set(autoHideEnabled ? max(autoHideSeconds, 1) : 0, forKey: "autoHideDelay")
+        guard !loading else { return }
+        UserDefaults.standard.set(autoHideEnabled ? autoHideSeconds : 0, forKey: "autoHideDelay")
+        UserDefaults.standard.set(autoHideSeconds, forKey: "autoHideSeconds")
         onAutoHideChanged?()
+    }
+
+    /// macOS forgets the login item when the app bundle is replaced, which is what every update
+    /// does. Called at launch: registers it again if the user had switched it on.
+    func restoreLaunchAtLogin() {
+        let defaults = UserDefaults.standard
+        let status = SMAppService.mainApp.status
+        guard defaults.object(forKey: "launchAtLogin") != nil else {
+            // Switched on in a version that didn't remember it yet.
+            if status == .enabled { defaults.set(true, forKey: "launchAtLogin") }
+            return
+        }
+        guard defaults.bool(forKey: "launchAtLogin"), status != .enabled, status != .requiresApproval else { return }
+        do {
+            try SMAppService.mainApp.register()
+            logMessage?("launch at login had been dropped by macOS (app replaced?): registered again")
+        } catch {
+            logMessage?("launch at login: registering again failed: \(error)")
+        }
+        reload()
+    }
+
+    /// Shows what's stored now: values can change outside the window (login items in System
+    /// Settings, `defaults write`).
+    func reload() {
+        loading = true
+        defer { loading = false }
+        let autoHide = SettingsModel.storedAutoHide
+        autoHideEnabled = autoHide.enabled
+        autoHideSeconds = min(max(autoHide.seconds, 1), 3600)
+        shortcut = .current
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+        mainDisplayOnly = UserDefaults.standard.bool(forKey: "hideOnMainDisplayOnly")
+        builtInDisplayOnly = UserDefaults.standard.bool(forKey: "builtInDisplayOnly")
     }
 }
 
@@ -153,8 +247,12 @@ struct SettingsView: View {
                     Text("Shortcut to hide and show")
                     Spacer()
                     ShortcutRecorder(shortcut: $model.shortcut, recording: $recording)
+                        .fixedSize() // as wide as its title, not the whole row
                     Button("Reset") { model.shortcut = .default }
                         .disabled(model.shortcut == .default)
+                }
+                if let error = model.shortcutError {
+                    Text(error).font(.callout).foregroundStyle(.red)
                 }
             }
             Section {
@@ -193,6 +291,7 @@ struct ShortcutRecorder: NSViewRepresentable {
     func makeNSView(context: Context) -> NSButton {
         let button = NSButton(title: "", target: context.coordinator, action: #selector(Coordinator.clicked))
         button.bezelStyle = .rounded
+        context.coordinator.button = button
         return button
     }
 
@@ -201,11 +300,17 @@ struct ShortcutRecorder: NSViewRepresentable {
         context.coordinator.parent = self
     }
 
+    static func dismantleNSView(_ button: NSButton, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     final class Coordinator: NSObject {
         var parent: ShortcutRecorder
+        weak var button: NSButton?
         private var monitor: Any?
+        private var windowObserver: NSObjectProtocol?
 
         init(_ parent: ShortcutRecorder) { self.parent = parent }
 
@@ -223,12 +328,19 @@ struct ShortcutRecorder: NSViewRepresentable {
                 self.stop()
                 return nil
             }
+            // Recording ends when the window is closed or left; otherwise the monitor would
+            // keep swallowing this app's key presses.
+            windowObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification, object: button?.window, queue: .main
+            ) { [weak self] _ in self?.stop() }
         }
 
-        private func stop() {
+        func stop() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
-            parent.recording = false
+            if let windowObserver { NotificationCenter.default.removeObserver(windowObserver) }
+            windowObserver = nil
+            if parent.recording { parent.recording = false }
         }
     }
 }
@@ -241,15 +353,17 @@ final class SettingsWindow {
     func show() {
         if window == nil {
             let controller = NSHostingController(rootView: SettingsView())
+            // Keeps the window as tall as the form, also when a text in it appears or changes.
+            controller.sizingOptions = [.preferredContentSize]
             let window = NSWindow(contentViewController: controller)
             window.title = "IconCloak Settings"
             window.styleMask = [.titled, .closable]
             window.isReleasedWhenClosed = false
-            // The window doesn't pick up SwiftUI's height on its own.
             window.setContentSize(controller.view.fittingSize)
             window.center()
             self.window = window
         }
+        SettingsModel.shared.reload()
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }
