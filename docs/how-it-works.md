@@ -107,12 +107,24 @@ Collapsed:  [app menus][filler] (notch) [| as filler] [«] [visible icons]
   the button's label and expands if it changes.
 - **Roles are assigned by position.** macOS 27 decides the initial order of new items and
   doesn't store it in the app's defaults, so on launch the left one of `»`/`|` becomes `»`.
-- **Arranging the items.** Item positions are owned by `MenuBarAgent` and aren't stored
-  anywhere an app can change (the app's defaults only hold a visibility flag). So IconCloak
-  posts ⌘-drags with `CGEvent` (then restores the cursor) to put the filler directly left
-  of `|` and `»` in front of the leftmost icon. This happens at launch, from the settings,
-  and after the user ⌘-dragged something in the menu bar (a global `leftMouseUp` monitor),
-  so icons can't be placed left of `»`.
+- **Arranging the items.** macOS sorts status items by a number (larger is further left) and
+  takes it, for a newly created item, from the app's defaults:
+  `NSStatusItem Preferred Position <autosaveName>`. So IconCloak moves its own items by
+  removing and creating them again, without touching the pointer. (Up to 0.1.7 it simulated
+  ⌘-drags for this.) What to know about these numbers (macOS 27.3):
+  - They're compared with each other, not with positions on screen. Those of other apps' items
+    can't be read, and a ⌘-drag renumbers some items.
+  - `»` gets a very large number. For the filler, IconCloak searches: it creates it with the
+    last number that worked, looks which side of `|` it landed on, and halves the range until
+    it sits directly left of `|`. Usually one to four tries of about 0.2 s each.
+  - Once an item was dragged, macOS remembers its place by its name, which beats the number,
+    and an item created again under the same name shows up at its old place for almost a
+    second. So every try uses a new `autosaveName`.
+  - An item that gets hidden (`isVisible = false`) loses its number, so the filler is created
+    again each time it's shown.
+
+  This happens at launch, from the settings, and after the user ⌘-dragged something in the
+  menu bar (a global `leftMouseUp` monitor), so icons can't be placed left of `»`.
 - **New icons.** macOS puts a new app's status item at the far left, which is the hidden
   section, so new icons would disappear right away. IconCloak remembers which apps' icons it
   has seen (by bundle ID). When an unknown app's icon shows up left of `|`, it ⌘-drags it right
@@ -132,26 +144,23 @@ Collapsed:  [app menus][filler] (notch) [| as filler] [«] [visible icons]
   is reported at `«` as well, and that state is fine. (0.1.7 took it for a misplaced filler
   and re-hid the icons on every switch to such an app.) And if shrinking and growing the right filler keeps repeating, it stops after
   three rounds, shows the icons and pauses auto-hide.
-- **Its own drags.** A simulated drag takes the real pointer for about a second, and checking
-  the arrangement shifts the icons for a moment (the filler has to be shown to be found). So
-  IconCloak waits for a quiet moment first: no mouse button held and the pointer at rest for
-  0.7 s away from the menu bar (on the menu bar a rest usually means aiming at the next
-  icon, so there it takes 4 s). It waits at most 30 s, though it never drags while a button
-  is held. After the user's own ⌘-drags there's no time limit: it checks once, when they've
-  left the menu bar, not after every drop. If the icons get hidden before that, it checks
-  right before hiding, since a filler pushed aside would keep them from hiding. It ignores the mouse-up of
-  its own drags, which otherwise look like the user's when the pointer is put back onto the
-  menu bar. After a drag the pointer is put back without events, so the icon under the drop
-  point still thinks it's hovered and may show its tooltip at the restored position for
-  good. Two seconds after a drag (and again only in a quiet moment), if another app's tooltip
-  is on screen, IconCloak moves the pointer away for an instant, as it does before hiding.
-  When it hides within a few seconds of one of its drags, it does that unconditionally one
-  second after the drop, because the tooltip may not be up yet.
-- **The filler goes last.** A drag made while the filler is hidden can push it one place
-  aside (this also happens with the user's own drags across `|`). So when arranging, the
-  filler is made visible first, `»` is moved if needed, and the filler is placed last (and checked once more: while the other icons are still
-  sliding aside, a drop can land one place short). A new
-  icon is moved with the filler visible too, which keeps it in place, so one drag is enough.
+- **Taking the pointer.** Only two things still do: moving a new app's icon (another app's item
+  can't be created again, so that needs a simulated ⌘-drag of about a second, once per app),
+  and the 50 ms flick against stranded tooltips. For the drag, IconCloak waits without a time
+  limit until no button is held and the pointer has rested for 2 s (on the menu bar, where a
+  rest usually means aiming at the next icon, 4 s). A listen-only event tap then notes whether
+  the user touches the mouse (its own events carry IconCloak's process ID), and the drag only
+  starts if they haven't. Checking the arrangement shifts the icons for a moment, so it waits
+  the same way, except when the user asks to hide the icons. It ignores the mouse-up of its
+  own drags, which otherwise look like the user's. After a drag the pointer is put back
+  without events, so the icon under the drop point still thinks it's hovered and may show its
+  tooltip at the restored position for good; two seconds later, if another app's tooltip is on
+  screen, IconCloak moves the pointer away for an instant, as it does before hiding.
+- **Items `»` can't pass.** macOS keeps some items at the far left, such as the Live Activity
+  that 27.3 shows for apps using Accessibility, and `»` can't go in front of them.
+  When `»` stays behind such an item, IconCloak remembers it (until the next launch) and lines
+  `»` up behind it. (0.1.7 repeated a useless drag on every check.)
+  macOS's own indicator icon for those apps isn't treated as a new app's icon either.
 - **Don't touch the drag sequence.** macOS 27.2 reorders status items with a WindowServer
   window drag (`MenuBarAgent` logs `com.apple.menubar:drag`, the WindowServer logs under
   `windowinteraction`). Extra simulated events around the drop (a pointer move 50 ms after

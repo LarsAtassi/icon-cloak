@@ -87,13 +87,13 @@ After launch you'll see two new items in the menu bar: `»` and a thin `|`.
 
 When an app you haven't used with IconCloak before adds a menu bar icon, macOS puts it at the
 far left, in the hidden section. IconCloak moves it right of `|` so you see it (if the icons
-are hidden at that moment, they're shown for a second while it does that). After that, the
+are hidden at that moment, they're shown for a second while it does that). This takes your
+mouse pointer for about a second, once per app, and only while you're not using the mouse. After that, the
 icon stays wherever you drag it.
 
 `»` always stays in front of the leftmost icon. If you drag an icon to its left, IconCloak
-moves `»` back in front once you've left the menu bar and stopped moving the mouse (the
-pointer briefly jumps to the menu bar and back), or right before the icons are hidden. The
-icon becomes one of the hidden ones.
+moves `»` back in front once you've stopped moving the mouse, or right before the icons are
+hidden. The icon becomes one of the hidden ones.
 
 ## Update
 

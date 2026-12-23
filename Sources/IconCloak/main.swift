@@ -118,11 +118,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // macOS 27 decides the initial order itself, so roles are assigned by position
         // (see ensureOrder): the left item is the divider, the right one the toggle.
         toggle = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        toggle.autosaveName = "IconCloak.toggle"
+        toggle.autosaveName = Self.itemName("toggle")
         divider = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        divider.autosaveName = "IconCloak.divider"
+        divider.autosaveName = Self.itemName("divider")
         filler = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        filler.autosaveName = "IconCloak.filler"
+        filler.autosaveName = Self.itemName("filler")
         // Accessibility calls block until the other app answers (6 s by default). IconCloak asks
         // from its main thread, which also serves its click tap, so a hung app must not hold
         // it up for long.
@@ -136,7 +136,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.log("auto-hide: \(self?.autoHideDelay.map { "\($0) s" } ?? "off")")
         }
         settings.onShortcutChanged = { [weak self] in self?.registerHotKey() }
-        settings.onArrangeItems = { [weak self] in self?.arrangeItems() }
+        settings.onArrangeItems = { [weak self] in
+            self?.impassableItems = [] // asked for explicitly: try again
+            self?.scheduleArrangement()
+        }
         settings.onOpenLog = { [weak self] in self?.openLog() }
         settings.onDisplayModeChanged = { [weak self] in
             guard let self else { return }
@@ -158,7 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.rolesReady = true
             self.updateStandby()
             self.scheduleAutoHide()
-            self.whenQuiet(maxWait: 4) { self.arrangeItems() }
+            self.scheduleArrangement()
         }
         // Keep the arrangement after the user ⌘-drags something in the menu bar: "»" back in
         // front, the filler next to "|" (global mouse monitors need Accessibility).
@@ -235,7 +238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if sender === toggle.button && !collapsed {
             return // "|" is only a boundary marker
         } else {
-            setCollapsed(!collapsed)
+            toggleByUser()
         }
     }
 
@@ -247,35 +250,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return x >= toggleRight - 36 && x <= toggleRight + 4
     }
 
+    /// Asked for by a click, the menu or the shortcut (not by auto-hide): don't make the user wait.
+    private var hideAsked = false
+
+    private func toggleByUser() {
+        hideAsked = !collapsed
+        setCollapsed(!collapsed)
+    }
+
     private func setCollapsed(_ value: Bool) {
-        guard value != collapsed, rolesReady, !arranging, !(value && standingBy) else { return }
+        guard value != collapsed, rolesReady, !(value && standingBy) else { return }
+        if arranging {
+            // Hide as soon as the items are in place.
+            if value {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.whenQuiet(superseding: "hide", rest: 0, restOnMenuBar: 0) { self?.setCollapsed(true) }
+                }
+            }
+            return
+        }
+        // Moving the mouse makes a tooltip go away by itself, so only a resting one needs help.
         if value, !hoverReleased, AXIsProcessTrusted(), foreignTooltipVisible() {
-            hoverReleased = true
-            releaseHover(reason: "before hiding (another app's tooltip was showing)")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.setCollapsed(true) }
+            whenQuiet(superseding: "hide", rest: 0.5, restOnMenuBar: userIsInMenuBar() ? 0.5 : 4) { [weak self] in
+                guard let self, !self.collapsed else { return }
+                self.hoverReleased = true
+                if self.foreignTooltipVisible() { self.releaseHover(reason: "before hiding (another app's tooltip was showing)") }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.setCollapsed(true) }
+            }
             return
         }
         hoverReleased = false
-        // The user ⌘-dragged and the arrangement hasn't been checked since: do it now, before
-        // hiding (a filler pushed aside would keep the icons from hiding).
+        // The arrangement hasn't been checked since the launch or the user's last ⌘-drag: do it
+        // now, before hiding (a filler pushed aside would keep the icons from hiding).
         if value, needsArrange, AXIsProcessTrusted() {
-            needsArrange = false
-            // Asked for by the user on the menu bar (click on "»"): right away. Otherwise
-            // (auto-hide, shortcut) when the pointer is at rest.
-            whenQuiet(superseding: "arrange", maxWait: userIsInMenuBar() ? 0 : 30) {
-                self.arrangeItems { self.setCollapsed(true) }
+            // It shifts the icons for a moment, so unless the user asked for it, not while they're
+            // using the mouse.
+            let asked = hideAsked
+            whenQuiet(superseding: "hide", rest: asked ? 0 : 2, restOnMenuBar: asked ? 0 : 4) { [weak self] in
+                guard let self, !self.collapsed else { return }
+                guard self.needsArrange else { return self.setCollapsed(true) }
+                self.needsArrange = false
+                self.arrangeItems(lookForNewIcons: false, evenIfMouseInUse: asked) { self.setCollapsed(true) }
             }
             return
         }
         // Right after one of IconCloak's own drags, the icon under the drop point still thinks
         // it's hovered (the pointer was put back without events). Hidden like that, its tooltip
-        // would show up later and stay. So let it know first, once macOS is done with the drop.
+        // would show up later and stay. So let it know first, once macOS is done with the drop,
+        // unless the user has moved the mouse since, which does the same.
         if value, AXIsProcessTrusted(), Date().timeIntervalSince(lastOwnDragEnd) < 4 {
-            let wait = max(0, 1 - Date().timeIntervalSince(lastOwnDragEnd))
+            let dragEnd = lastOwnDragEnd
             lastOwnDragEnd = .distantPast
-            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0, 1 - Date().timeIntervalSince(dragEnd))) { [weak self] in
                 guard let self else { return }
-                if NSEvent.pressedMouseButtons == 0 { self.releaseHover(reason: "after moving an item, before hiding") }
+                let moved = self.mouseIdleTime() < Date().timeIntervalSince(dragEnd) - 0.2
+                if !moved, NSEvent.pressedMouseButtons == 0 { self.releaseHover(reason: "after moving an item, before hiding") }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.setCollapsed(true) }
             }
             return
@@ -291,9 +320,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             toggleRightInset = screen.frame.maxX - frame.maxX
         }
         collapsed = value
+        hideAsked = false
         if value {
             fillerScreen = nil
-            filler.isVisible = true
+            showFiller()
             updateFillers()
             startScreenWatch()
             verifyCollapse()
@@ -327,7 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                 guard let self else { return }
                 // An arrangement that was still due when the icons got hidden.
-                if self.needsArrange { self.whenQuiet(superseding: "arrange") { self.arrangeItems() } }
+                if self.needsArrange { self.scheduleArrangement() }
                 else { self.adoptNewStatusItems() }
             }
         }
@@ -488,7 +518,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.repairedFiller = true
                     self.log("| is pushed aside and the filler sits on its side: checking the arrangement")
                     self.setCollapsed(false)
-                    self.arrangeItems { self.setCollapsed(true) }
+                    self.needsArrange = true
+                    self.setCollapsed(true) // arranges first, once the mouse is at rest
                     return
                 }
                 self.shrinkSteps += 1
@@ -825,7 +856,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             configureButtons()
             autoHideSuspended = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                self.whenQuiet(maxWait: 4) { self.arrangeItems() }
+                self.scheduleArrangement()
                 self.scheduleAutoHide()
             }
         }
@@ -851,6 +882,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         get { Set(UserDefaults.standard.stringArray(forKey: "appsWithoutIcons") ?? []) }
         set { UserDefaults.standard.set(Array(newValue).sorted(), forKey: "appsWithoutIcons") }
     }
+
+    /// macOS's own indicator for apps that use Accessibility (since 27.3). Not a new app's icon.
+    private static let systemIndicators: Set<String> = ["com.apple.accessibility.AXVisualSupportAgent"]
 
     /// Visible menu bar icons per app, from each app's own accessibility (AXExtrasMenuBar).
     /// Icons in the overflow aren't listed.
@@ -886,7 +920,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.peeking = true
                 self.setCollapsed(false)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                    self.adoptNewStatusItems(checking: id) { self.endPeek() }
+                    self.adoptNewStatusItems(checking: id) {
+                        self.peeking = false
+                        self.setCollapsed(true)
+                    }
+                }
+                // If it takes longer (the user is using the mouse), don't leave "»" invisible.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+                    guard !self.collapsed, self.glyphsHidden else { return }
+                    self.glyphsHidden = false
+                    self.configureButtons()
                 }
             }
         }
@@ -898,21 +941,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func userDraggedInMenuBar() {
         guard !standingBy else { return }
         needsArrange = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            // No time limit: while the user stays on the menu bar, nothing happens. If the icons
-            // get hidden first, `setCollapsed` checks the arrangement before hiding.
-            self.whenQuiet(superseding: "arrange", maxWait: .infinity) {
-                if self.needsArrange { self.arrangeItems() }
-            }
-        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.scheduleArrangement() }
     }
 
-    private func endPeek(tries: Int = 5) {
-        peeking = false
-        setCollapsed(true)
-        // Hiding is refused while items are being arranged; try again shortly.
-        if !collapsed, tries > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.endPeek(tries: tries - 1) }
+    /// Checks the arrangement once the user isn't using the mouse. If the icons get hidden
+    /// first, `setCollapsed` does it before hiding.
+    private func scheduleArrangement() {
+        needsArrange = true
+        whenQuiet(superseding: "arrange") {
+            guard self.needsArrange else { return }
+            if self.arranging { // one is still running: check again after it
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.scheduleArrangement() }
+            } else {
+                self.arrangeItems()
+            }
         }
     }
 
@@ -932,6 +974,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard let boundary = itemFrame(Label.toggle, on: screen) else { completion?(); return }
         let newApps = Set(items.filter { !known.contains($0.app) && $0.frame.midX < boundary.minX }.map(\.app))
+            .subtracting(Self.systemIndicators)
         // Many unknown icons at once are an existing arrangement (e.g. settings were lost), not
         // new apps, so they're only remembered. New apps come one or two at a time.
         let move = newApps.count <= 3 ? newApps : []
@@ -945,11 +988,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Moves the icon of `app` from the hidden section to right of "|", then looks for more.
     private func moveNewIcon(of app: String, completion: (() -> Void)?) {
         guard !collapsed, !arranging, !standingBy, AXIsProcessTrusted(), let screen = targetScreen() else { completion?(); return }
-        knownIconApps.insert(app) // one attempt per app, also if it fails
         arranging = true
         // With the filler visible, the drop can't change which side of "|" it's on.
-        filler.length = NSStatusItem.variableLength
-        filler.isVisible = true
+        showFiller()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
             guard let boundary = itemFrame(Label.toggle, on: screen),
                   let item = statusItemsByApp().first(where: { $0.app == app && $0.frame.midX < boundary.minX
@@ -960,6 +1001,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 completion?()
                 return
             }
+            guard pointerIsFree() else {
+                arranging = false
+                configureButtons()
+                log("new icon of \(app): the mouse is in use, waiting")
+                whenQuiet { self.moveNewIcon(of: app, completion: completion) }
+                return
+            }
+            knownIconApps.insert(app) // one attempt per app, also if it fails
             log("new icon of \(app) in the hidden section: moving it right of |")
             // Dropping onto the right part of "|" inserts after it.
             drag(from: item.frame.midX, to: boundary.maxX - 5, on: screen) {
@@ -976,26 +1025,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var quietGeneration: [String: Int] = [:]
 
-    /// Runs `action` once the user isn't using the mouse: no button held, the pointer away from
-    /// the menu bar and at rest for a moment. IconCloak's simulated drags take the pointer for
-    /// about a second and checking the arrangement shifts the icons, which is jarring
-    /// mid-movement. After `maxWait` only a held button still delays it. With `superseding`, a newer request with the same
-    /// key replaces a waiting one.
-    private func whenQuiet(superseding key: String? = nil, maxWait: TimeInterval = 30, _ action: @escaping () -> Void) {
+    /// Seconds since the last mouse event (IconCloak's own simulated ones included).
+    private func mouseIdleTime() -> TimeInterval {
+        [CGEventType.mouseMoved, .leftMouseDragged, .leftMouseDown, .leftMouseUp, .rightMouseDown, .scrollWheel]
+            .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? 0
+    }
+
+    /// Runs `action` once the user isn't using the mouse: no button held and the pointer at rest.
+    /// IconCloak's simulated drags take the pointer for about a second and checking the
+    /// arrangement shifts the icons, which is jarring mid-movement. There's no time limit:
+    /// nothing here is urgent enough to take the pointer from a moving hand. A pointer resting
+    /// on the menu bar usually means the user is aiming at the next icon, so there it takes
+    /// longer. With `superseding`, a newer request with the same key replaces a waiting one.
+    private func whenQuiet(superseding key: String? = nil, rest: TimeInterval = 2, restOnMenuBar: TimeInterval = 4,
+                           _ action: @escaping () -> Void) {
         var generation = 0
         if let key {
             generation = (quietGeneration[key] ?? 0) + 1
             quietGeneration[key] = generation
         }
-        let deadline = Date().addingTimeInterval(maxWait)
         func check() {
             if let key, quietGeneration[key] != generation { return }
-            let idle = [CGEventType.mouseMoved, .leftMouseDragged, .leftMouseDown, .leftMouseUp, .scrollWheel]
-                .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? 0
-            // A pointer resting on the menu bar usually means the user is aiming at the next
-            // icon (short pauses between drags), so there it takes a much longer rest.
-            let quiet = idle >= (userIsInMenuBar() ? 4 : 0.7)
-            if NSEvent.pressedMouseButtons == 0, quiet || Date() >= deadline {
+            let idle = mouseIdleTime()
+            if NSEvent.pressedMouseButtons == 0, idle >= rest, idle >= restOnMenuBar || !userIsInMenuBar() {
+                watchUserMouse()
                 action()
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { check() }
@@ -1004,65 +1057,204 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         check()
     }
 
+    // An arrangement can take several drags over a few seconds. The wait above only covers its
+    // start, so from there on a listen-only event tap notes whether the user touches the mouse
+    // (IconCloak's own events carry its process ID), and every drag asks `pointerIsFree` first.
+
+    private var mouseTap: CFMachPort?
+    private var mouseTapEnd: DispatchWorkItem?
+    private var userUsedMouse = false
+
+    private func watchUserMouse() {
+        if !arranging { userUsedMouse = false } // else it belongs to the running arrangement
+        if mouseTap == nil {
+            let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseDragged, .rightMouseDown, .otherMouseDown, .scrollWheel]
+            mouseTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
+                                         eventsOfInterest: types.reduce(0) { $0 | CGEventMask(1 << $1.rawValue) },
+                                         callback: { _, type, event, ctx in
+                let me = Unmanaged<AppDelegate>.fromOpaque(ctx!).takeUnretainedValue()
+                if type != .tapDisabledByTimeout, type != .tapDisabledByUserInput,
+                   event.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) {
+                    #if ICONCLOAK_DEV
+                    if !me.userUsedMouse { me.log("(user's mouse seen, type \(type.rawValue))") }
+                    #endif
+                    me.userUsedMouse = true
+                }
+                return Unmanaged.passUnretained(event)
+            }, userInfo: Unmanaged.passUnretained(self).toOpaque())
+            if let mouseTap {
+                CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, mouseTap, 0), .commonModes)
+            }
+        }
+        // Only while needed: no reason to wake up for every mouse movement all day.
+        if let mouseTap { CGEvent.tapEnable(tap: mouseTap, enable: true) }
+        mouseTapEnd?.cancel()
+        let end = DispatchWorkItem { [weak self] in
+            guard let self, let tap = self.mouseTap else { return }
+            CGEvent.tapEnable(tap: tap, enable: false)
+            self.userUsedMouse = true // unknown from here on: ask `whenQuiet` again
+        }
+        mouseTapEnd = end
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: end)
+    }
+
+    /// Whether the user has left the mouse alone since `whenQuiet` let the current action start.
+    private func pointerIsFree() -> Bool { !userUsedMouse && NSEvent.pressedMouseButtons == 0 }
+
     // MARK: - Arranging the items
 
-    /// Item positions are owned by MenuBarAgent and can't be set through an API, so IconCloak
-    /// arranges its items with simulated ⌘-drags (needs Accessibility) and puts the cursor back:
-    /// the filler directly left of "|", then "»" in front of the leftmost icon.
+    // Where an item goes is decided when it's created: macOS sorts status items by a number, larger
+    // is further left, and for a new item takes it from the app's defaults ("NSStatusItem
+    // Preferred Position <autosaveName>"). So IconCloak moves its own items by creating them
+    // again, without touching the pointer. The numbers of other items can't be read and change
+    // when the user ⌘-drags something, so the place next to "|" has to be searched for.
+
+    // macOS remembers the place of an item that was ever dragged by its name, and that beats the
+    // number (and an item created again under the same name shows up at its old place for almost
+    // a second). So an item that has to move gets a new name every time.
+
+    private static let farLeft = 100_000.0
+
+    private static func itemName(_ role: String) -> String {
+        UserDefaults.standard.string(forKey: "itemName.\(role)") ?? "IconCloak.\(role)"
+    }
+
+    private static func newItemName(_ role: String) -> String { "IconCloak.\(role).\(Int(Date().timeIntervalSince1970 * 1000))" }
+
+    private func recreate(_ old: NSStatusItem, as role: String, named name: String, at position: Double) -> NSStatusItem {
+        let defaults = UserDefaults.standard
+        let oldName = old.autosaveName ?? ""
+        NSStatusBar.system.removeStatusItem(old)
+        for key in ["Preferred Position", "VisibleCC", "Visible"] { defaults.removeObject(forKey: "NSStatusItem \(key) \(oldName)") }
+        defaults.set(position, forKey: "NSStatusItem Preferred Position \(name)")
+        defaults.set(name, forKey: "itemName.\(role)")
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.autosaveName = name
+        item.isVisible = true
+        return item
+    }
+
+    /// Shows the filler where it was last found to be right. (macOS forgets an item's number when
+    /// it's hidden, so it's created again.)
+    private func showFiller() {
+        if let position = UserDefaults.standard.object(forKey: "fillerPosition") as? Double {
+            filler = recreate(filler, as: "filler", named: Self.newItemName("filler"), at: position)
+            configureButtons()
+        }
+        filler.length = NSStatusItem.variableLength
+        filler.isVisible = true
+    }
+
+    /// Calls back once macOS has placed the item (after about 0.15 s): when its frame is the same
+    /// twice in a row.
+    private func whenPlaced(_ label: String, on screen: NSScreen, _ action: @escaping (CGRect?) -> Void) {
+        var last: CGRect?
+        func check(_ tries: Int) {
+            let frame = itemFrame(label, on: screen)
+            if tries == 0 || (frame != nil && frame == last) { return action(frame) }
+            last = frame
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) { check(tries - 1) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { check(20) }
+    }
+
     @objc private func arrangeItems() { arrangeItems(then: nil) }
 
     /// Puts "»" in front and the filler directly left of "|", then checks for new icons.
-    private func arrangeItems(then completion: (() -> Void)?) {
-        guard !collapsed, !arranging, !standingBy, AXIsProcessTrusted(), let screen = screenWithPointer() else { completion?(); return }
+    private func arrangeItems(lookForNewIcons: Bool = true, evenIfMouseInUse: Bool = false, then completion: (() -> Void)?) {
+        guard !collapsed, !arranging, !standingBy, AXIsProcessTrusted(), let screen = targetScreen() else { completion?(); return }
         arranging = true
         needsArrange = false
         log("checking the arrangement")
-        filler.length = NSStatusItem.variableLength
-        filler.isVisible = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
-            func placeFiller(attempt: Int = 1) {
-                let done = { [self] in
-                    arranging = false
-                    configureButtons() // hides the filler again
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.adoptNewStatusItems(completion: completion) }
-                }
-                guard let f = itemFrame(Label.filler, on: screen), let t = itemFrame(Label.toggle, on: screen),
-                      abs(f.maxX - t.minX) > 3, attempt <= 2 else { return done() }
-                // Dropping onto the left part of "|" inserts before it; approaching from the left,
-                // stop just short of it.
-                let target = f.midX < t.minX ? t.minX - 4 : t.minX + 3
-                log("moving filler next to | (x=\(Int(f.midX)) → \(Int(target)))")
-                drag(from: f.midX, to: target, on: screen) {
-                    // Look again: while the other icons are still sliding aside, the drop can
-                    // land one place short.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { placeFiller(attempt: attempt + 1) }
-                }
+        showFiller()
+
+        func finish() {
+            arranging = false
+            configureButtons() // hides the filler again
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                if lookForNewIcons { self.adoptNewStatusItems(completion: completion) } else { completion?() }
             }
-            // "»" first and the filler last, visible all the while: a drag made while the filler
-            // is hidden can push it one place aside.
-            if let move = dividerMove(on: screen) {
-                log("moving » from x=\(Int(move.from)) to x=\(Int(move.to))")
-                drag(from: move.from, to: move.to, on: screen) {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { placeFiller() }
+        }
+        /// False if the user is using the mouse again: the rest is left for the next quiet moment.
+        func mayContinue() -> Bool {
+            if NSEvent.pressedMouseButtons == 0, evenIfMouseInUse || !userUsedMouse { return true }
+            log("the mouse is in use: arranging the rest later")
+            arranging = false
+            configureButtons()
+            needsArrange = true
+            // With a completion (hiding), that comes back here before hiding.
+            if let completion { completion() } else { scheduleArrangement() }
+            return false
+        }
+        // Search for a number that puts the filler directly left of "|", starting from the last
+        // one that did: widen the range until the place is inside, then halve it.
+        var low = 0.0, high: Double?, step = 16.0, tries = 0
+        func placeFiller(_ fillerFrame: CGRect?, at position: Double?) {
+            guard let f = fillerFrame, let t = itemFrame(Label.toggle, on: screen), abs(f.maxX - t.minX) > 3 else {
+                if let position, fillerFrame != nil {
+                    log("filler placed next to | (\(tries) tries, position \(position))")
                 }
-            } else {
-                placeFiller()
+                return finish()
+            }
+            guard tries < 30 else {
+                log("no place for the filler next to | found")
+                return finish()
+            }
+            guard mayContinue() else { return }
+            var next = UserDefaults.standard.object(forKey: "fillerPosition") as? Double ?? Double(screen.frame.maxX - t.minX)
+            #if ICONCLOAK_DEV
+            log("(try \(tries): \(position ?? -1) → filler \(Int(f.minX))..\(Int(f.maxX)), | \(Int(t.minX)))")
+            #endif
+            if let position {
+                if f.midX > t.minX { low = position } else { high = position }
+                if let high, low > 0 { next = (low + high) / 2 }
+                else if let high { next = max(high - step, high / 2); step *= 4 }
+                else if low > 0 { next = low + step; step *= 4 }
+            }
+            tries += 1
+            UserDefaults.standard.set(next, forKey: "fillerPosition") // if interrupted, go on from here
+            filler = recreate(filler, as: "filler", named: Self.newItemName("filler"), at: next)
+            configureButtons()
+            // Its own label for every try: the one before it can still be listed for a moment.
+            let label = "\(Label.filler) try \(tries)."
+            filler.button?.setAccessibilityLabel(label)
+            whenPlaced(label, on: screen) { placeFiller($0, at: next) }
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
+            guard let past = itemBeforeDivider(on: screen) else {
+                return whenPlaced(Label.filler, on: screen) { placeFiller($0, at: nil) }
+            }
+            guard mayContinue() else { return }
+            log("moving » to the far left, past \(past)")
+            divider = recreate(divider, as: "divider", named: Self.newItemName("divider"), at: Self.farLeft)
+            configureButtons()
+            whenPlaced(Label.divider, on: screen) { [self] _ in
+                // Some items can't be passed (macOS's own Live Activities at the far left).
+                // Remember those, or every check would try again.
+                if itemBeforeDivider(on: screen) == past {
+                    log("» can't go past \(past): leaving it there")
+                    impassableItems.insert(past)
+                }
+                whenPlaced(Label.filler, on: screen) { placeFiller($0, at: nil) }
             }
         }
     }
 
-    /// The ⌘-drag that puts "»" in front of the leftmost menu bar icon (so all icons between it
-    /// and "|" are the hidden section), or nil if it's already there.
-    private func dividerMove(on screen: NSScreen) -> (from: CGFloat, to: CGFloat)? {
+    /// Items "»" couldn't be moved in front of (see `menuBarItems`), until the next launch.
+    private var impassableItems: Set<String> = []
+
+    /// The leftmost menu bar icon if "»" isn't in front of it (so that all icons between "»" and
+    /// "|" are the hidden section), leaving out those it can't pass.
+    private func itemBeforeDivider(on screen: NSScreen) -> String? {
         guard let dividerFrame = itemFrame(Label.divider, on: screen) else { return nil }
         // Only this display's menu bar (every display has one), right of the notch if there is one.
         let start = screen.auxiliaryTopRightArea?.minX ?? screen.frame.minX
-        guard let leftmost = menuBarItemFrames()
-            .filter({ $0.minX >= start && $0.maxX <= screen.frame.maxX })
-            .min(by: { $0.minX < $1.minX }),
-            dividerFrame.minX > leftmost.minX + 2 // else it's already in front
+        guard let leftmost = menuBarItems()
+            .filter({ $0.frame.minX >= start && $0.frame.maxX <= screen.frame.maxX && !impassableItems.contains($0.name) })
+            .min(by: { $0.frame.minX < $1.frame.minX }), dividerFrame.minX > leftmost.frame.minX + 2
         else { return nil }
-        return (dividerFrame.midX, leftmost.minX + 3)
+        return leftmost.name
     }
 
     /// Where one of IconCloak's items actually is on `screen`'s menu bar (global top-left
@@ -1096,6 +1288,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Never while the user holds a mouse button (e.g. is dragging an icon): two drags at once
         // don't work, and this one would take the pointer away mid-drag.
         guard let screen, let primary = NSScreen.screens.first, NSEvent.pressedMouseButtons == 0 else { completion?(); return }
+        #if ICONCLOAK_DEV
+        if devFailDrags { log("(drag suppressed)"); completion?(); return }
+        #endif
         ownDragUntil = Date().addingTimeInterval(2)
         // CoreGraphics uses top-left coordinates from the primary display; x is shared with AppKit.
         let y = primary.frame.maxY - screen.frame.maxY + 12
@@ -1136,15 +1331,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Frames (global top-left coordinates) of all status items MenuBarAgent is drawing.
     private func menuBarItemFrames() -> [CGRect] {
+        menuBarItemElements().map { axFrame($0) }.filter { $0.width > 0 && $0.width < 200 }
+    }
+
+    /// The same with a name to recognize each item by: its texts without digits (counters
+    /// change), or the process it belongs to if it has none.
+    private func menuBarItems() -> [(frame: CGRect, name: String)] {
+        menuBarItemElements().compactMap { element in
+            let frame = axFrame(element)
+            guard frame.width > 0, frame.width < 200 else { return nil }
+            let texts = ([element] + axChildren(element)).flatMap { part in
+                [kAXIdentifierAttribute, kAXDescriptionAttribute, kAXTitleAttribute].compactMap { axString(part, $0) }
+            }
+            let name = texts.joined(separator: " ").filter { !$0.isNumber }.trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty { return (frame, name) }
+            var pid: pid_t = 0
+            AXUIElementGetPid(axChildren(element).first ?? element, &pid)
+            return (frame, "item of process \(pid)")
+        }
+    }
+
+    private func menuBarItemElements() -> [AXUIElement] {
         guard let agent = NSWorkspace.shared.runningApplications.first(where: {
             $0.executableURL?.lastPathComponent == "MenuBarAgent"
         }) else { return [] }
-        let app = AXUIElementCreateApplication(agent.processIdentifier)
-        return axChildren(app)
+        return axChildren(AXUIElementCreateApplication(agent.processIdentifier))
             .filter { axString($0, kAXRoleAttribute) == kAXWindowRole }
             .flatMap { axChildren($0) }
-            .map { axFrame($0) }
-            .filter { $0.width > 0 && $0.width < 200 }
     }
 
     // MARK: - Items
@@ -1201,6 +1414,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Swap roles if the user (or macOS) put the toggle left of the divider.
     private func ensureOrder() {
+        defer {
+            // Create them in these roles next time.
+            UserDefaults.standard.set(toggle.autosaveName, forKey: "itemName.toggle")
+            UserDefaults.standard.set(divider.autosaveName, forKey: "itemName.divider")
+        }
         guard !collapsed, let t = toggle.button?.window?.frame, let d = divider.button?.window?.frame, t.minX < d.minX else { return }
         swap(&toggle, &divider)
         configureButtons()
@@ -1233,7 +1451,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
             InstallEventHandler(GetApplicationEventTarget(), { _, _, ctx in
                 let me = Unmanaged<AppDelegate>.fromOpaque(ctx!).takeUnretainedValue()
-                DispatchQueue.main.async { me.setCollapsed(!me.collapsed) }
+                DispatchQueue.main.async { me.toggleByUser() }
                 return noErr
             }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &hotKeyHandler)
         }
@@ -1249,10 +1467,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     #if ICONCLOAK_DEV
     static var evLines: [String] = []
+    private var devFailDrags = false
     /// Remote control for automated testing, compiled only into dev builds
     /// (`scripts/build-app.sh --dev`). Any local process can post these notifications, and
     /// IconCloak holds the Accessibility permission, so this must never ship in a release.
-    /// Usage: `build/ctl collapse|expand|log|axdump|extras|trace|evlog:<s>|nowatch|misplace|fillervis:0/1|keyname:<code>|settingserr:0/1|loginitem:0/1|builtinonly:0/1|userdrag:x1,x2|pressoverflow|click:x,y|cmddrag:x1,x2|autohide:<s>|len:<item>,<n>|front|arrange`.
+    /// Usage: `build/ctl collapse|expand|log|axdump|extras|trace|evlog:<s>|items|arrangequiet|usemouse:<s>|faildrag:0/1|nowatch|misplace|fillervis:0/1|keyname:<code>|settingserr:0/1|loginitem:0/1|builtinonly:0/1|userdrag:x1,x2|pressoverflow|click:x,y|cmddrag:x1,x2|autohide:<s>|len:<item>,<n>|front|arrange`.
     private func installDevControls() {
         DistributedNotificationCenter.default().addObserver(forName: .init("dev.iconcloak.cmd"), object: nil, queue: .main) { [weak self] note in
             guard let self, let cmd = note.object as? String else { return }
@@ -1326,6 +1545,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case let c where c.hasPrefix("loginitem:"):
                 SettingsModel.shared.launchAtLogin = c.hasSuffix("1")
                 self.log("login item: status \(SMAppService.mainApp.status.rawValue), error \(SettingsModel.shared.launchAtLoginError ?? "none")")
+            case let c where c.hasPrefix("usemouse:"):
+                // Pretends the user touches the mouse in N seconds.
+                DispatchQueue.main.asyncAfter(deadline: .now() + (Double(c.dropFirst(9)) ?? 0)) { self.userUsedMouse = true }
+            case let c where c.hasPrefix("place:"):
+                // "place:filler,300": puts one of IconCloak's items at a position number.
+                let p = c.dropFirst(6).split(separator: ",").map(String.init)
+                guard p.count == 2, let n = Double(p[1]) else { return }
+                let name = "IconCloak.\(p[0]).t\(Int(Date().timeIntervalSince1970))"
+                switch p[0] {
+                case "filler": self.filler = self.recreate(self.filler, as: p[0], named: name, at: n)
+                case "divider": self.divider = self.recreate(self.divider, as: p[0], named: name, at: n)
+                default: self.toggle = self.recreate(self.toggle, as: "toggle", named: name, at: n)
+                }
+                self.configureButtons()
+            case let c where c.hasPrefix("probe:"):
+                // "probe:381,new" / "probe:381,same": creates the filler there and logs where it is over time.
+                let p = c.dropFirst(6).split(separator: ",").map(String.init)
+                guard let n = Double(p[0]), let screen = self.targetScreen() else { return }
+                self.arranging = true
+                let name = p.last == "same" ? "IconCloak.filler.probe" : "IconCloak.filler.p\(Int(Date().timeIntervalSince1970 * 10))"
+                self.filler = self.recreate(self.filler, as: "filler", named: name, at: n)
+                self.configureButtons()
+                let label = "\(Label.filler) probe\(Int(n))."
+                self.filler.button?.setAccessibilityLabel(label)
+                let t0 = Date(); var seen: [String] = []
+                func sample() {
+                    let f = self.itemFrame(label, on: screen).map { Int($0.minX) } ?? -1, t = self.itemFrame(Label.toggle, on: screen).map { Int($0.minX) } ?? -1
+                    let w = Int(self.filler.button?.window?.frame.minX ?? -1)
+                    let line = "\(f)/|\(t)/win\(w)"
+                    if seen.last?.hasSuffix(line) != true { seen.append("\(Int(Date().timeIntervalSince(t0) * 1000))ms \(line)") }
+                    if Date().timeIntervalSince(t0) < 1.3 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { sample() } }
+                    else { self.log("probe \(p): \(seen.joined(separator: "  "))"); self.arranging = false }
+                }
+                sample()
+            case "arrangequiet": self.scheduleArrangement()
+            case "faildrag:1": self.devFailDrags = true
+            case "faildrag:0": self.devFailDrags = false
+            case "items": self.log("items: \(self.menuBarItems().sorted { $0.frame.minX < $1.frame.minX }.map { "\(Int($0.frame.minX)) \($0.name)" })")
             case "nowatch": self.screenWatch?.invalidate(); self.log("screen watch stopped")
             case "trace":
                 // Logs where "|" and the filler are, every 0.15 s for 4 s.
@@ -1444,7 +1701,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Diagnostics
 
-    @objc private func toggleFromMenu() { setCollapsed(!collapsed) }
+    @objc private func toggleFromMenu() { toggleByUser() }
 
     @objc private func openLog() { NSWorkspace.shared.open(logURL) }
 

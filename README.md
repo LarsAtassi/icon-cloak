@@ -80,8 +80,7 @@ every time you rebuild. You can delete the certificate anytime in Keychain Acces
 | Settings (auto-hide, shortcut, launch at login) | Right-click `»` → Settings… |
 
 `»` always stays in front of the leftmost icon. If you drag an icon to its left, IconCloak
-moves `»` back in front, so that icon joins the hidden ones. It does this with a quick
-simulated ⌘-drag (also once at launch) and puts your mouse pointer back afterwards.
+moves `»` back in front, so that icon joins the hidden ones.
 
 ## Permissions and privacy
 
