@@ -269,13 +269,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
-        // Moving the mouse makes a tooltip go away by itself, so only a resting one needs help.
-        if value, !hoverReleased, AXIsProcessTrusted(), foreignTooltipVisible() {
-            whenQuiet(superseding: "hide", rest: 0.5, restOnMenuBar: userIsInMenuBar() ? 0.5 : 4) { [weak self] in
+        // The icon under a resting pointer vanishes when hidden, and its tooltip would stay. (A
+        // tooltip that's up while the pointer is elsewhere can't be helped from here, and moving
+        // the pointer for it would only be a nuisance.)
+        if value, !hoverReleased, AXIsProcessTrusted(), pointerIsOnMenuBar(), foreignTooltipVisible() {
+            whenQuiet(superseding: "hide", rest: 0.5, restOnMenuBar: 0.5) { [weak self] in
                 guard let self, !self.collapsed else { return }
                 self.hoverReleased = true
-                if self.foreignTooltipVisible() { self.releaseHover(reason: "before hiding (another app's tooltip was showing)") }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.setCollapsed(true) }
+                guard self.pointerIsOnMenuBar(), self.foreignTooltipVisible() else { return self.setCollapsed(true) }
+                self.endHover { self.setCollapsed(true) }
             }
             return
         }
@@ -319,6 +321,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                   let screen = NSScreen.screens.first(where: { $0.frame.minX <= frame.midX && frame.midX < $0.frame.maxX }) {
             toggleRightInset = screen.frame.maxX - frame.maxX
         }
+        if value, foreignTooltipVisible() { log("hiding while a tooltip is showing: \(tooltipOwners())") }
+        shieldMenuBar(for: 0.6) // the icons are about to slide
         collapsed = value
         hideAsked = false
         if value {
@@ -664,6 +668,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func tooltipOwners() -> String {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        return windows.filter { ($0[kCGWindowLayer as String] as? Int) == 103 }
+            .map { $0[kCGWindowOwnerName as String] as? String ?? "?" }.joined(separator: ", ")
+    }
+
+    private func pointerIsOnMenuBar() -> Bool {
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) else { return false }
+        return mouse.y >= screen.frame.maxY - max(screen.frame.maxY - screen.visibleFrame.maxY, 24)
+    }
+
+    // When icons slide along the menu bar (shown, hidden or rearranged), one that passes under
+    // the resting pointer takes it for a hover, and once it has moved on it never hears that the
+    // pointer left. Its tooltip then appears a moment later, wherever the pointer is by then, and
+    // stays. So while icons slide, an invisible window lies over them and keeps the pointer from
+    // them. Clicks on that part of the menu bar don't get through during that time.
+
+    private var shields: [NSPanel] = []
+    private var shieldEnd: DispatchWorkItem?
+
+    private func shieldMenuBar(for seconds: TimeInterval) {
+        let screens = NSScreen.screens
+        while shields.count > screens.count { shields.removeLast().orderOut(nil) }
+        while shields.count < screens.count {
+            let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+            panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+            panel.isOpaque = false
+            panel.hasShadow = false
+            // Fully transparent windows let the mouse through; this can't be seen.
+            panel.backgroundColor = NSColor.black.withAlphaComponent(0.005)
+            panel.ignoresMouseEvents = false
+            shields.append(panel)
+        }
+        for (panel, screen) in zip(shields, screens) {
+            let left = screen.auxiliaryTopRightArea?.minX ?? screen.frame.midX
+            let height = max(screen.frame.maxY - screen.visibleFrame.maxY, 24)
+            panel.setFrame(NSRect(x: left, y: screen.frame.maxY - height, width: screen.frame.maxX - left, height: height), display: true)
+            panel.orderFrontRegardless()
+        }
+        shieldEnd?.cancel()
+        let end = DispatchWorkItem { [weak self] in self?.shields.forEach { $0.orderOut(nil) } }
+        shieldEnd = end
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: end)
+    }
+
+    private func dropShield() {
+        shieldEnd?.cancel()
+        shields.forEach { $0.orderOut(nil) }
+    }
+
+    /// Ends the hover on the icon under the resting pointer: a shield between them and a mouse
+    /// event at the same spot, so the pointer doesn't move. Only if the tooltip is still up after
+    /// that, the pointer is moved away for an instant.
+    private func endHover(_ completion: @escaping () -> Void) {
+        shieldMenuBar(for: 1.2)
+        if let location = CGEvent(source: nil)?.location {
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: location, mouseButton: .left)?.post(tap: .cghidEventTap)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [self] in
+            guard foreignTooltipVisible(), pointerIsFree(), pointerIsOnMenuBar() else {
+                log("ended the hover before hiding, without moving the pointer")
+                return completion()
+            }
+            releaseHover(reason: "before hiding (another app's tooltip was showing)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: completion)
+        }
+    }
+
     /// A tooltip whose icon goes into the overflow stays on screen for good: the icon vanished
     /// under the pointer, so its app never got a "mouse exited" (and only real pointer movement
     /// over its visible icon clears it). So before hiding, move the pointer off the menu bar for
@@ -991,6 +1065,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         arranging = true
         // With the filler visible, the drop can't change which side of "|" it's on.
         showFiller()
+        dropShield() // it would be in the way of the drag
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
             guard let boundary = itemFrame(Label.toggle, on: screen),
                   let item = statusItemsByApp().first(where: { $0.app == app && $0.frame.midX < boundary.minX
@@ -1122,6 +1197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static func newItemName(_ role: String) -> String { "IconCloak.\(role).\(Int(Date().timeIntervalSince1970 * 1000))" }
 
     private func recreate(_ old: NSStatusItem, as role: String, named name: String, at position: Double) -> NSStatusItem {
+        shieldMenuBar(for: 0.6)
         let defaults = UserDefaults.standard
         let oldName = old.autosaveName ?? ""
         NSStatusBar.system.removeStatusItem(old)
@@ -1170,6 +1246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         func finish() {
             arranging = false
+            shieldMenuBar(for: 0.6)
             configureButtons() // hides the filler again
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 if lookForNewIcons { self.adoptNewStatusItems(completion: completion) } else { completion?() }
@@ -1579,6 +1656,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     else { self.log("probe \(p): \(seen.joined(separator: "  "))"); self.arranging = false }
                 }
                 sample()
+            case "shield": self.shieldMenuBar(for: 5)
+            case let c where c.hasPrefix("rest:"):
+                // Test only: puts the pointer somewhere with real mouse events and leaves it there.
+                let p = c.dropFirst(5).split(separator: ",").compactMap { Double($0) }
+                guard p.count == 2 else { return }
+                for i in 0..<4 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.03) {
+                        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: p[0] + Double(3 - i), y: p[1]), mouseButton: .left)?.post(tap: .cghidEventTap)
+                    }
+                }
+            case "tips": self.log("tooltips: [\(self.tooltipOwners())]")
             case "arrangequiet": self.scheduleArrangement()
             case "faildrag:1": self.devFailDrags = true
             case "faildrag:0": self.devFailDrags = false

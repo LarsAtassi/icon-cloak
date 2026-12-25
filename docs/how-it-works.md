@@ -92,11 +92,15 @@ Collapsed:  [app menus][filler] (notch) [| as filler] [«] [visible icons]
 - **Settling.** Measurements only count when seen twice in a row, and the own-`«` decision
   waits 1.5 s after a resize and needs three consistent checks, because macOS passes
   through in-between layouts (and can move its `«` between the fillers) while animating.
-- **Stranded tooltips.** If the pointer rests on an icon that then goes into the overflow,
-  its app never gets a "mouse exited", and the icon's tooltip stays on screen for good (only
-  real pointer movement over the visible icon clears it; events sent straight to the app
-  don't). So when another app's tooltip is showing at the moment IconCloak hides, it first
-  moves the pointer off the menu bar for a moment and puts it back without events.
+- **Stranded tooltips.** An icon that slides under the resting pointer while the icons are shown
+  or hidden seems to take it for a hover, and never gets a "mouse exited" once it has moved on.
+  Its tooltip then appears wherever the pointer is by then and stays (only moving the pointer
+  over the visible icon clears it; events sent straight to the app don't, and macOS doesn't let
+  another app hide a menu bar app). So for about 0.6 s while icons slide, an invisible window
+  over the menu bar right of the notch keeps the pointer from them. If the pointer rests on the
+  menu bar with a tooltip up when IconCloak hides, it puts that window in between and posts a
+  mouse event at the same spot; only if the tooltip is still there does it move the pointer off
+  the menu bar for an instant and back.
 - **Finding its own items.** `NSStatusItem` window frames don't follow the layout macOS
   shows, so IconCloak gives its items accessibility labels and reads their real positions
   from `MenuBarAgent`'s accessibility tree.
@@ -155,7 +159,7 @@ Collapsed:  [app menus][filler] (notch) [| as filler] [«] [visible icons]
   own drags, which otherwise look like the user's. After a drag the pointer is put back
   without events, so the icon under the drop point still thinks it's hovered and may show its
   tooltip at the restored position for good; two seconds later, if another app's tooltip is on
-  screen, IconCloak moves the pointer away for an instant, as it does before hiding.
+  screen, IconCloak moves the pointer away for an instant.
 - **Items `»` can't pass.** macOS keeps some items at the far left, such as the Live Activity
   that 27.3 shows for apps using Accessibility, and `»` can't go in front of them.
   When `»` stays behind such an item, IconCloak remembers it (until the next launch) and lines
